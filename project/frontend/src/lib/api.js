@@ -1,9 +1,10 @@
 import axios from "axios";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+const BACKEND_URL = (process.env.REACT_APP_BACKEND_URL ||
+  (process.env.NODE_ENV === "production" ? "https://lastmile-delivery-tracker-wcgq.onrender.com" : "http://localhost:8000")).replace(/\/+$/, "");
 export const API = `${BACKEND_URL}/api`;
 
-export const api = axios.create({ baseURL: API, withCredentials: true });
+export const api = axios.create({ baseURL: API, withCredentials: true, timeout: 45000 });
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("lm_token");
@@ -12,6 +13,8 @@ api.interceptors.request.use((config) => {
 });
 
 export function apiError(e) {
+  if (e?.code === "ECONNABORTED") return "The server is taking longer than expected. Please try again.";
+  if (!e?.response && e?.request) return "Unable to reach the server. Check your connection and try again.";
   const detail = e?.response?.data?.detail;
   if (detail == null) return e?.message || "Something went wrong. Please try again.";
   if (typeof detail === "string") return detail;

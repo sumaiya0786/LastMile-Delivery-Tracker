@@ -1,12 +1,12 @@
 import bcrypt from "bcryptjs";
 
-export function hashPassword(plain) {
-  return bcrypt.hashSync(plain, 10);
+export async function hashPassword(plain) {
+  return bcrypt.hash(plain, 10);
 }
 
-export function verifyPassword(plain, hash) {
+export async function verifyPassword(plain, hash) {
   try {
-    return bcrypt.compareSync(plain, hash);
+    return await bcrypt.compare(plain, hash);
   } catch {
     return false;
   }

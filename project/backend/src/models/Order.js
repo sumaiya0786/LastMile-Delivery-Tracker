@@ -153,6 +153,10 @@ const orderSchema = new mongoose.Schema({
     required: true,
   },
 
+  request_key: { type: String, unique: true, sparse: true },
+  otp_failed_attempts: { type: Number, default: 0 },
+  otp_failed_at: { type: String, default: null },
+
   dedupe_key: {
     type: String,
     required: true,

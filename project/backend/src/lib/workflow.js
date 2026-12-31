@@ -28,6 +28,10 @@ export const FROZEN_STATUSES = new Set([DAMAGED, LOST]);
 export const PRE_PICKUP = new Set([CREATED, CONFIRMED, PENDING_ASSIGNMENT, ASSIGNED]);
 
 export const MAX_ATTEMPTS = 2;
+export const ACTIVE_ASSIGNMENT_STATUSES = [
+  ASSIGNED, PICKED_UP, IN_TRANSIT, OUT_FOR_DELIVERY, RESCHEDULED,
+  FAILED_ATTEMPT, ADDRESS_EXCEPTION, CANCELLATION_REQUESTED, DAMAGED, LOST,
+];
 
 // status -> { nextStatus: [roles allowed] }
 export const TRANSITIONS = {
@@ -82,7 +86,7 @@ export function validateTransition(order, toStatus, role) {
   const current = order.status;
   if (toStatus === current) return `Order is already ${current}`;
   const edges = TRANSITIONS[current] || {};
-  if (!(toStatus in edges)) return `Illegal transition: ${current} -> ${toStatus}`;
+  if (!Object.hasOwn(edges, toStatus)) return `Illegal transition: ${current} -> ${toStatus}`;
   if (!edges[toStatus].includes(role)) {
     return `Role '${role}' is not permitted to move an order from ${current} to ${toStatus}`;
   }
@@ -93,4 +97,8 @@ export function validateTransition(order, toStatus, role) {
     return "Address must be corrected before resuming delivery";
   }
   return null;
+}
+
+export function availableTransitions(order, role) {
+  return allowedNext(order.status, role).filter((status) => !validateTransition(order, status, role));
 }

@@ -123,8 +123,8 @@ export default function OrderDetail() {
   const [newAddress, setNewAddress] = useState("");
   const [agentId, setAgentId] = useState("");
 
-  const load = useCallback(async () => {
-    setError("");
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) setError("");
     try {
       const [o, h] = await Promise.all([
         api.get(`/orders/${id}`),
@@ -133,11 +133,12 @@ export default function OrderDetail() {
 
       setOrder(o.data);
       setHistory(h.data);
-      setNewArea(o.data.destination_area);
-      setNewAddress(o.data.delivery_address);
+      if (!quiet) {
+        setNewArea(o.data.destination_area);
+        setNewAddress(o.data.delivery_address);
+      }
     } catch (e) {
-      setError(apiError(e));
-      setOrder(false);
+      if (!quiet) { setError(apiError(e)); setOrder(false); }
     }
   }, [id]);
 
@@ -156,6 +157,14 @@ export default function OrderDetail() {
         .catch(() => {});
     }
   }, [load, role]);
+
+  useEffect(() => {
+    if (busy || dlg) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) load(true);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [busy, dlg, load]);
 
   const openDlg = (kind, to_status = null) => {
     setReason("");
@@ -313,10 +322,9 @@ export default function OrderDetail() {
 
   const allowed = order.allowed_transitions || [];
   const canCancel =
-    role !== "agent" &&
-    !["DELIVERED", "CANCELLED", "RETURNED"].includes(order.status);
+    role !== "agent" && (allowed.includes("CANCELLED") || allowed.includes("CANCELLATION_REQUESTED"));
 
-  const showOtp = role === "customer" || role === "admin";
+  const showOtp = role === "customer" && Boolean(order.otp);
   const isB2B = order.order_type === "B2B";
 
   return (
@@ -669,7 +677,7 @@ export default function OrderDetail() {
 
                 {allowed
                   .filter(
-                    (s) => !(s === "CANCELLED" && role !== "admin")
+                    (s) => !["ASSIGNED", "RESCHEDULED", "CONFIRMED"].includes(s) && !(s === "CANCELLED" && role !== "admin")
                   )
                   .map((s) => (
                     <Button
@@ -687,6 +695,7 @@ export default function OrderDetail() {
                           : "default"
                       }
                       className="w-full rounded-md"
+                      disabled={busy}
                       onClick={() => openDlg("transition", s)}
                     >
                       {s === "DELIVERED"
@@ -713,7 +722,7 @@ export default function OrderDetail() {
                   </Button>
                 ) : null}
 
-                {order.status === "FAILED_ATTEMPT" ? (
+                {allowed.includes("RESCHEDULED") ? (
                   <Button
                     data-testid="reschedule-button"
                     variant="outline"
@@ -736,14 +745,13 @@ export default function OrderDetail() {
                       "CREATED",
                       "CONFIRMED",
                       "PENDING_ASSIGNMENT",
-                      "ASSIGNED",
                     ].includes(order.status)
                       ? "Request cancellation"
                       : "Cancel order"}
                   </Button>
                 ) : null}
 
-                {role === "admin" ? (
+                {role === "admin" && !["DELIVERED", "CANCELLED", "RETURNED"].includes(order.status) ? (
                   <Button
                     data-testid="admin-override-button"
                     variant="secondary"
@@ -894,13 +902,11 @@ export default function OrderDetail() {
                     {[
                       "CONFIRMED",
                       "PENDING_ASSIGNMENT",
-                      "ASSIGNED",
                       "PICKED_UP",
                       "IN_TRANSIT",
                       "OUT_FOR_DELIVERY",
                       "DELIVERED",
                       "FAILED_ATTEMPT",
-                      "RESCHEDULED",
                       "ADDRESS_EXCEPTION",
                       "DAMAGED",
                       "LOST",

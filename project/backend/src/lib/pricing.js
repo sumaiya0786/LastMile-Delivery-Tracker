@@ -1,226 +1,76 @@
-// Backend-only pricing engine. Never reimplement on the client.
+// Server-side tariff; quote and order creation share the same calculation.
+import { zoneForArea } from "./zones.js";
 
 export const VOLUMETRIC_DIVISOR = 5000;
-export const MIN_SHIPPING_CHARGE = 40.0;
-export const INTER_ZONE_SURCHARGE_PCT = 25.0;
-export const COD_FEE = 30.0;
-export const GST_PCT = 18.0;
+export const MIN_SHIPPING_CHARGE = 40;
+export const INTER_ZONE_SURCHARGE_PCT = 25;
+export const COD_FEE = 30;
+export const GST_PCT = 18;
+export const B2B_DISCOUNT_PCT = 20;
+export const WEIGHT_SLABS = [[0.5, 40], [1, 60], [2, 95], [5, 165], [10, 290]];
+export const PER_EXTRA_KG_ABOVE_TOP_SLAB = 28;
+const round2 = (value) => Math.round(value * 100) / 100;
+export const roundUpHalf = (value) => Math.ceil(value * 2 - 1e-9) / 2;
 
-// B2B gets a 20% discount on the shipping charge.
-export const B2B_DISCOUNT_PCT = 20.0;
-
-// [upperLimitKg, flatCharge]
-export const WEIGHT_SLABS = [
-  [0.5, 40.0],
-  [1.0, 60.0],
-  [2.0, 95.0],
-  [5.0, 165.0],
-  [10.0, 290.0],
-];
-
-export const PER_EXTRA_KG_ABOVE_TOP_SLAB = 28.0;
-
-function round2(v) {
-  return Math.round(v * 100) / 100;
+export function badRequest(detail, status = 422) {
+  return Object.assign(new Error(detail), { status });
 }
 
-// Round up to nearest 0.5 kg
-export function roundUpHalf(value) {
-  return Math.ceil(value * 2 - 1e-9) / 2;
-}
-
-function slabCharge(chargeableWeight) {
-  for (const [upper, charge] of WEIGHT_SLABS) {
-    if (chargeableWeight <= upper + 1e-9) {
-      return {
-        charge,
-        label: `Up to ${upper} kg`,
-      };
-    }
+export function positiveNumber(value, field, max) {
+  if (!["number", "string"].includes(typeof value) || !Number.isFinite(Number(value)) ||
+      Number(value) <= 0 || Number(value) > max) {
+    throw badRequest(`${field} must be a positive number no greater than ${max}`);
   }
-
-  const [topUpper, topCharge] =
-    WEIGHT_SLABS[WEIGHT_SLABS.length - 1];
-
-  const extraKg = Math.ceil(
-    chargeableWeight - topUpper
-  );
-
-  const charge =
-    topCharge +
-    extraKg * PER_EXTRA_KG_ABOVE_TOP_SLAB;
-
-  return {
-    charge,
-    label: `Above ${topUpper} kg (+${extraKg} kg x Rs.${PER_EXTRA_KG_ABOVE_TOP_SLAB})`,
-  };
+  return Number(value);
 }
 
-export function calculatePrice({
-  actualWeightKg,
-  lengthCm,
-  widthCm,
-  heightCm,
-  originZone,
-  destinationZone,
-  paymentMode,
-  orderType,
-}) {
-  // 1. Volumetric weight
-  const volumetric = round2(
-    (lengthCm * widthCm * heightCm) /
-      VOLUMETRIC_DIVISOR
-  );
+export function quoteForOrder(input = {}) {
+  const origin_zone = zoneForArea(input.origin_area);
+  const destination_zone = zoneForArea(input.destination_area);
+  const parcel = {
+    actual_weight_kg: positiveNumber(input.actual_weight_kg, "Weight (kg)", 10000),
+    length_cm: positiveNumber(input.length_cm, "Length (cm)", 1000),
+    width_cm: positiveNumber(input.width_cm, "Width (cm)", 1000),
+    height_cm: positiveNumber(input.height_cm, "Height (cm)", 1000),
+    payment_mode: input.payment_mode ?? "PREPAID",
+    order_type: input.order_type ?? "B2C",
+  };
+  if (!["PREPAID", "COD"].includes(parcel.payment_mode)) throw badRequest("Invalid payment mode");
+  if (!["B2B", "B2C"].includes(parcel.order_type)) throw badRequest("Invalid order type");
+  const breakdown = calculatePrice({
+    actualWeightKg: parcel.actual_weight_kg, lengthCm: parcel.length_cm,
+    widthCm: parcel.width_cm, heightCm: parcel.height_cm,
+    originZone: origin_zone, destinationZone: destination_zone,
+    paymentMode: parcel.payment_mode, orderType: parcel.order_type,
+  });
+  return { origin_zone, destination_zone, breakdown, parcel };
+}
 
-  // 2. Chargeable weight
-  const heavier = Math.max(
-    actualWeightKg,
-    volumetric
-  );
-
-  const chargeable =
-    roundUpHalf(heavier);
-
-  // 3. Weight slab
-  const {
-    charge: baseCharge,
-    label: slabLabel,
-  } = slabCharge(chargeable);
-
-  const originalShippingCharge =
-    Math.max(
-      baseCharge,
-      MIN_SHIPPING_CHARGE
-    );
-
-  const minimumApplied =
-    baseCharge < MIN_SHIPPING_CHARGE;
-
-  // 4. B2B discount
-  const isB2B =
-    orderType === "B2B";
-
-  const b2bDiscount = isB2B
-    ? round2(
-        (originalShippingCharge *
-          B2B_DISCOUNT_PCT) /
-          100
-      )
-    : 0.0;
-
-  const shippingCharge = isB2B
-    ? round2(
-        originalShippingCharge -
-          b2bDiscount
-      )
-    : round2(
-        originalShippingCharge
-      );
-
-  // 5. Inter-zone surcharge
-  const interZone =
-    originZone !== destinationZone;
-
-  const surcharge = interZone
-    ? round2(
-        (shippingCharge *
-          INTER_ZONE_SURCHARGE_PCT) /
-          100
-      )
-    : 0.0;
-
-  // 6. COD
-  const isCod =
-    paymentMode === "COD";
-
-  const codFee = isCod
-    ? COD_FEE
-    : 0.0;
-
-  // 7. Taxable amount
-  const taxable = round2(
-    shippingCharge +
-      surcharge +
-      codFee
-  );
-
-  // 8. GST
-  const gst = round2(
-    (taxable * GST_PCT) / 100
-  );
-
-  // 9. Final total
-  const total = Math.round(
-    taxable + gst
-  );
-
-  // 10. Complete breakdown
+export function calculatePrice({ actualWeightKg, lengthCm, widthCm, heightCm, originZone, destinationZone, paymentMode, orderType }) {
+  const volumetric = lengthCm * widthCm * heightCm / VOLUMETRIC_DIVISOR;
+  const chargeable = Math.max(0.5, roundUpHalf(Math.max(actualWeightKg, volumetric)));
+  const slab = WEIGHT_SLABS.find(([upper]) => chargeable <= upper);
+  const [top, topCharge] = WEIGHT_SLABS.at(-1);
+  const extra = Math.ceil(chargeable - top);
+  const baseCharge = slab ? slab[1] : topCharge + extra * PER_EXTRA_KG_ABOVE_TOP_SLAB;
+  const slabLabel = slab ? `Up to ${slab[0]} kg` : `Above ${top} kg (+${extra} kg x Rs.${PER_EXTRA_KG_ABOVE_TOP_SLAB})`;
+  const original = Math.max(baseCharge, MIN_SHIPPING_CHARGE);
+  const b2b = orderType === "B2B";
+  const discount = b2b ? round2(original * B2B_DISCOUNT_PCT / 100) : 0;
+  const shipping = round2(original - discount);
+  const interZone = originZone !== destinationZone;
+  const surcharge = interZone ? round2(shipping * INTER_ZONE_SURCHARGE_PCT / 100) : 0;
+  const cod = paymentMode === "COD" ? COD_FEE : 0;
+  const taxable = round2(shipping + surcharge + cod);
+  const gst = round2(taxable * GST_PCT / 100);
   return {
-    actual_weight_kg:
-      round2(actualWeightKg),
-
-    volumetric_weight_kg:
-      volumetric,
-
-    chargeable_weight_kg:
-      chargeable,
-
-    volumetric_divisor:
-      VOLUMETRIC_DIVISOR,
-
-    slab_label:
-      slabLabel,
-
-    slab_charge:
-      round2(baseCharge),
-
-    minimum_charge_applied:
-      minimumApplied,
-
-    order_type:
-      isB2B ? "B2B" : "B2C",
-
-    original_shipping_charge:
-      round2(originalShippingCharge),
-
-    b2b_discount_pct:
-      isB2B
-        ? B2B_DISCOUNT_PCT
-        : 0.0,
-
-    b2b_discount:
-      b2bDiscount,
-
-    shipping_charge:
-      shippingCharge,
-
-    inter_zone:
-      interZone,
-
-    inter_zone_surcharge_pct:
-      interZone
-        ? INTER_ZONE_SURCHARGE_PCT
-        : 0.0,
-
-    inter_zone_surcharge:
-      surcharge,
-
-    cod_fee:
-      codFee,
-
-    taxable_amount:
-      taxable,
-
-    gst_pct:
-      GST_PCT,
-
-    gst_amount:
-      gst,
-
-    total_amount:
-      total,
-
-    currency:
-      "INR",
+    actual_weight_kg: round2(actualWeightKg), volumetric_weight_kg: round2(volumetric),
+    chargeable_weight_kg: chargeable, volumetric_divisor: VOLUMETRIC_DIVISOR,
+    slab_label: slabLabel, slab_charge: baseCharge, minimum_charge_applied: baseCharge < MIN_SHIPPING_CHARGE,
+    order_type: b2b ? "B2B" : "B2C", original_shipping_charge: original,
+    b2b_discount_pct: b2b ? B2B_DISCOUNT_PCT : 0, b2b_discount: discount, shipping_charge: shipping,
+    inter_zone: interZone, inter_zone_surcharge_pct: interZone ? INTER_ZONE_SURCHARGE_PCT : 0,
+    inter_zone_surcharge: surcharge, cod_fee: cod, taxable_amount: taxable,
+    gst_pct: GST_PCT, gst_amount: gst, total_amount: Math.round(taxable + gst), currency: "INR",
   };
 }

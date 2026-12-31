@@ -40,6 +40,43 @@ const initial = {
   package_description: "",
 };
 
+const AreaSelect = ({
+    areas,
+    value,
+    onChange,
+    testid,
+  }) => (
+    <Select
+      value={value}
+      onValueChange={onChange}
+    >
+      <SelectTrigger
+        data-testid={testid}
+        className="mt-1.5 h-11 rounded-none"
+      >
+        <SelectValue />
+      </SelectTrigger>
+
+      <SelectContent
+        position="popper"
+        sideOffset={6}
+        className="z-[100] max-h-72 w-[var(--radix-select-trigger-width)] border border-[#3a3d40] bg-[#111315] text-white opacity-100 shadow-2xl"
+      >
+        {areas.map((area) => (
+          <SelectItem
+            key={area.area}
+            value={area.area}
+            data-testid={`${testid}-option-${area.area}`}
+            className="bg-[#111315] text-white focus:bg-[#24282b] focus:text-white"
+          >
+            {area.area} · {area.zone}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+
+
 export default function CreateOrder() {
   const navigate = useNavigate();
 
@@ -60,6 +97,7 @@ export default function CreateOrder() {
    * the newest price.
    */
   const quoteRequestId = useRef(0);
+  const submittingRef = useRef(false);
 
   const [idemKey] = useState(
     () =>
@@ -105,10 +143,7 @@ export default function CreateOrder() {
     const valid =
       Boolean(form.origin_area) &&
       Boolean(form.destination_area) &&
-      weight > 0 &&
-      length > 0 &&
-      width > 0 &&
-      height > 0;
+      [weight, length, width, height].every(n => Number.isFinite(n) && n > 0);
 
     /*
      * Increase request ID whenever ANY pricing-related
@@ -132,6 +167,7 @@ export default function CreateOrder() {
     setQuoting(true);
 
     let cancelled = false;
+    const controller = new AbortController();
 
     const timer = setTimeout(async () => {
       try {
@@ -157,7 +193,7 @@ export default function CreateOrder() {
               form.payment_mode === "COD"
                 ? "COD"
                 : "PREPAID",
-          }
+          }, { signal: controller.signal }
         );
 
         /*
@@ -189,6 +225,7 @@ export default function CreateOrder() {
 
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
   }, [
@@ -208,6 +245,8 @@ export default function CreateOrder() {
 
   const submit = async (e) => {
     e.preventDefault();
+    if (submittingRef.current || quoting || !quote) return;
+    submittingRef.current = true;
 
     setError("");
     setSubmitting(true);
@@ -273,6 +312,7 @@ export default function CreateOrder() {
       setError(msg);
       toast.error(msg);
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -281,40 +321,6 @@ export default function CreateOrder() {
   // AREA SELECT
   // =====================================================
 
-  const AreaSelect = ({
-    value,
-    onChange,
-    testid,
-  }) => (
-    <Select
-      value={value}
-      onValueChange={onChange}
-    >
-      <SelectTrigger
-        data-testid={testid}
-        className="mt-1.5 h-11 rounded-none"
-      >
-        <SelectValue />
-      </SelectTrigger>
-
-      <SelectContent
-        position="popper"
-        sideOffset={6}
-        className="z-[100] max-h-72 w-[var(--radix-select-trigger-width)] border border-[#3a3d40] bg-[#111315] text-white opacity-100 shadow-2xl"
-      >
-        {areas.map((area) => (
-          <SelectItem
-            key={area.area}
-            value={area.area}
-            data-testid={`${testid}-option-${area.area}`}
-            className="bg-[#111315] text-white focus:bg-[#24282b] focus:text-white"
-          >
-            {area.area} · {area.zone}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
 
   // =====================================================
   // RENDER
@@ -347,6 +353,7 @@ export default function CreateOrder() {
                 <Label>Pickup area</Label>
 
                 <AreaSelect
+                  areas={areas}
                   value={form.origin_area}
                   onChange={set("origin_area")}
                   testid="origin-area-select"
@@ -357,6 +364,7 @@ export default function CreateOrder() {
                 <Label>Delivery area</Label>
 
                 <AreaSelect
+                  areas={areas}
                   value={form.destination_area}
                   onChange={set("destination_area")}
                   testid="destination-area-select"

@@ -1,13 +1,11 @@
+import mongoose from "mongoose";
 import { verifyAccessToken } from "../lib/jwt.js";
 import User from "../models/User.js";
 
 export async function getCurrentUser(req, res, next) {
   try {
-    let token = req.cookies?.access_token;
-    if (!token) {
-      const header = req.headers.authorization || "";
-      if (header.startsWith("Bearer ")) token = header.slice(7);
-    }
+    const header = req.headers.authorization || "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : req.cookies?.access_token;
     if (!token) return res.status(401).json({ detail: "Not authenticated" });
 
     let payload;
@@ -21,9 +19,11 @@ export async function getCurrentUser(req, res, next) {
     }
     if (payload.type !== "access") return res.status(401).json({ detail: "Invalid token type" });
 
-    const user = await User.findById(payload.sub).lean();
+    if (!mongoose.isObjectIdOrHexString(payload.sub)) return res.status(401).json({ detail: "Invalid token" });
+    const user = await User.findById(payload.sub).select("-password_hash").lean();
     if (!user) return res.status(401).json({ detail: "User not found" });
 
+    if (user.active === false) return res.status(403).json({ detail: "This account has been deactivated" });
     req.user = { ...user, id: String(user._id) };
     delete req.user.password_hash;
     delete req.user._id;

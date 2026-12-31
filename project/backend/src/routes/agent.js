@@ -6,7 +6,7 @@ import * as W from "../lib/workflow.js";
 
 const router = express.Router();
 
-const ACTIVE = [W.ASSIGNED, W.PICKED_UP, W.IN_TRANSIT, W.OUT_FOR_DELIVERY, W.RESCHEDULED, W.FAILED_ATTEMPT, W.ADDRESS_EXCEPTION];
+
 
 router.patch("/availability", getCurrentUser, requireRoles("agent"), async (req, res, next) => {
   try {
@@ -23,13 +23,12 @@ router.patch("/availability", getCurrentUser, requireRoles("agent"), async (req,
 
 router.get("/stats", getCurrentUser, requireRoles("agent"), async (req, res, next) => {
   try {
-    const active = await Order.countDocuments({ agent_id: req.user.id, status: { $in: ACTIVE } });
-    const delivered = await Order.countDocuments({ agent_id: req.user.id, status: W.DELIVERED });
-    const exceptions = await Order.countDocuments({
-      agent_id: req.user.id,
-      status: { $in: [W.DAMAGED, W.LOST, W.ADDRESS_EXCEPTION, W.FAILED_ATTEMPT] },
-    });
-    const me = await User.findById(req.user.id).lean();
+    const [active, delivered, exceptions] = await Promise.all([
+      Order.countDocuments({ agent_id: req.user.id, status: { $in: W.ACTIVE_ASSIGNMENT_STATUSES } }),
+      Order.countDocuments({ agent_id: req.user.id, status: W.DELIVERED }),
+      Order.countDocuments({ agent_id: req.user.id, status: { $in: [W.DAMAGED, W.LOST, W.ADDRESS_EXCEPTION, W.FAILED_ATTEMPT] } }),
+    ]);
+    const me = req.user;
     res.json({
       active,
       delivered,

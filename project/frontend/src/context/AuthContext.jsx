@@ -1,18 +1,26 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { api } from "@/lib/api";
+import { api, apiError } from "@/lib/api";
 
 const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [connectionError, setConnectionError] = useState("");
 
   const refresh = useCallback(async () => {
+    setLoading(true);
+    setConnectionError("");
     try {
       const { data } = await api.get("/auth/me");
       setUser(data);
-    } catch {
-      setUser(false);
+    } catch (error) {
+      if ([401, 403].includes(error.response?.status)) {
+        localStorage.removeItem("lm_token");
+        setUser(false);
+      } else {
+        setConnectionError(apiError(error));
+      }
     } finally {
       setLoading(false);
     }
@@ -52,7 +60,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, setUser, refresh }}>
+    <AuthContext.Provider value={{ user, loading, connectionError, login, register, logout, setUser, refresh }}>
       {children}
     </AuthContext.Provider>
   );

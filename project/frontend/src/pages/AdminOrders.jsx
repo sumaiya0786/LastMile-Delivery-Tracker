@@ -25,25 +25,27 @@ export default function AdminOrders() {
     api.get("/admin/agents").then((r) => setAgents(r.data)).catch(() => {});
   }, []);
 
-  const load = useCallback(() => {
-    setOrders(null);
+  const load = useCallback((signal) => {
+    setError("");
     const params = {};
     if (f.status !== ALL) params.status = f.status;
     if (f.zone !== ALL) params.zone = f.zone;
     if (f.agent_id !== ALL) params.agent_id = f.agent_id;
     if (f.search.trim()) params.search = f.search.trim();
     api
-      .get("/orders", { params })
-      .then((r) => setOrders(r.data))
+      .get("/orders", { params, signal })
+      .then((r) => { if (!signal.aborted) setOrders(r.data); })
       .catch((e) => {
+        if (signal.aborted) return;
         setError(apiError(e));
         setOrders([]);
       });
   }, [f]);
 
   useEffect(() => {
-    const t = setTimeout(load, 250);
-    return () => clearTimeout(t);
+    const controller = new AbortController();
+    const t = setTimeout(() => load(controller.signal), 250);
+    return () => { clearTimeout(t); controller.abort(); };
   }, [load]);
 
   const set = (k) => (v) => setF((prev) => ({ ...prev, [k]: v }));
