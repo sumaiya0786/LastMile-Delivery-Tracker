@@ -1,1193 +1,225 @@
 import express from "express";
-import crypto from "crypto";
+import { createHash } from "node:crypto";
 import mongoose from "mongoose";
 import Order from "../models/Order.js";
 import User from "../models/User.js";
-import { getCurrentUser } from "../middleware/auth.js";
-import { zoneForArea } from "../lib/zones.js";
-import { calculatePrice } from "../lib/pricing.js";
-import {
-  genOtp,
-  genTrackingId,
-  logEvent,
-  applyTransition,
-  pushNotification,
-} from "../lib/services.js";
+import StatusHistory from "../models/StatusHistory.js";
+import { getCurrentUser, requireRoles } from "../middleware/auth.js";
+import { zoneForArea, ZONES } from "../lib/zones.js";
+import { badRequest, calculatePrice, quoteForOrder } from "../lib/pricing.js";
+import { genOtp, genTrackingId, logEvent, applyTransition, pushNotification, serializeOrder, updateOrder } from "../lib/services.js";
 import * as W from "../lib/workflow.js";
 
 const router = express.Router();
-
-const nowIso = () => new Date().toISOString();
-
-function serialize(order) {
-  const o = order.toObject
-    ? order.toObject()
-    : { ...order };
-
-  o.id = String(o._id);
-
-  delete o._id;
-  delete o.__v;
-
-  return o;
-}
-
-async function getOrderOr404(orderId, res) {
-  if (!mongoose.Types.ObjectId.isValid(orderId)) {
-    res.status(404).json({
-      detail: "Order not found",
-    });
-    return null;
+router.use(getCurrentUser);
+const pendingSubmissions = new Set();
+const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const fail = (message, status = 409) => { throw badRequest(message, status); };
+const requiredText = (value, field, min = 1, max = 1000) => {
+  if (typeof value !== "string" || value.trim().length < min || value.trim().length > max) {
+    fail(`${field} must be ${min}–${max} characters`, 422);
   }
+  return value.trim();
+};
+const reasonText = (reason) => requiredText(reason, "Reason", 3, 500);
+const detail = (order, user) => ({
+  ...serializeOrder(order, user, true),
+  allowed_transitions: W.availableTransitions(order, user.role),
+});
 
-  const order = await Order.findById(orderId);
-
-  if (!order) {
-    res.status(404).json({
-      detail: "Order not found",
-    });
-    return null;
-  }
-
+async function visibleOrder(req) {
+  if (!mongoose.isObjectIdOrHexString(req.params.id)) fail("Order not found", 404);
+  const order = await Order.findById(req.params.id);
+  if (!order) fail("Order not found", 404);
+  const { role, id } = req.user;
+  if (role !== "admin" && !(role === "customer" && order.customer_id === id) &&
+      !(role === "agent" && order.agent_id === id)) fail("You do not have access to this order", 403);
   return order;
 }
 
-function assertVisible(order, user, res) {
-  const role = user.role;
+function checkTransition(order, status, role) {
+  const error = W.validateTransition(order, status, role);
+  if (error) fail(error);
+}
 
-  if (role === "admin") return true;
+async function currentDetail(req, res) {
+  res.json(detail(await visibleOrder(req), req.user));
+}
 
-  if (
-    role === "customer" &&
-    order.customer_id === user.id
-  ) {
-    return true;
+router.post("/", requireRoles("customer", "admin"), async (req, res) => {
+  const p = req.body || {};
+  const { origin_zone, destination_zone, parcel, breakdown } = quoteForOrder(p);
+  const fields = {};
+  for (const [key, min, max] of [
+    ["pickup_address", 5, 1000], ["delivery_address", 5, 1000],
+    ["receiver_name", 1, 150], ["receiver_phone", 1, 40], ["package_description", 1, 1000],
+  ]) fields[key] = requiredText(p[key], key.replaceAll("_", " "), min, max);
+  let customerId = req.user.id;
+  let customerName = req.user.name;
+  if (req.user.role === "admin") {
+    if (!mongoose.isObjectIdOrHexString(p.customer_id)) fail("Valid customer_id is required", 400);
+    const customer = await User.findOne({ _id: p.customer_id, role: "customer", active: { $ne: false } }).select("name").lean();
+    if (!customer) fail("Customer not found", 404);
+    customerId = String(customer._id);
+    customerName = customer.name;
   }
-
-  if (
-    role === "agent" &&
-    order.agent_id === user.id
-  ) {
-    return true;
+  const requestKey = p.idempotency_key == null ? undefined :
+    hash([customerId, requiredText(p.idempotency_key, "Idempotency key", 1, 128)]);
+  const fp = hash([customerId, p.origin_area, p.destination_area, parcel, fields]);
+  const lockKey = requestKey || fp;
+  if (pendingSubmissions.has(lockKey)) fail("Order is already being submitted. Please retry in a moment.");
+  pendingSubmissions.add(lockKey);
+  try {
+    if (requestKey) {
+      const previous = await Order.findOne({ customer_id: customerId, request_key: requestKey });
+      if (previous) {
+        if (previous.dedupe_key !== fp) fail("This submission key was already used for a different order.");
+        return res.json(serializeOrder(previous, req.user, true));
+      }
+    }
+    const existing = await Order.findOne({ customer_id: customerId, dedupe_key: fp, status: { $nin: [...W.TERMINAL_STATUSES] } }).select("tracking_id");
+    if (existing) fail(`A near-identical active order already exists (${existing.tracking_id}). Duplicate submission blocked.`);
+    let order;
+    for (let i = 0; i < 5; i++) {
+      try {
+        order = await Order.create({
+          tracking_id: genTrackingId(), customer_id: customerId, customer_name: customerName,
+          origin_area: p.origin_area, destination_area: p.destination_area, origin_zone, destination_zone,
+          ...fields, ...parcel, price_breakdown: breakdown, total_amount: breakdown.total_amount,
+          status: W.CREATED, otp: genOtp(), dedupe_key: fp, request_key: requestKey,
+        });
+        break;
+      } catch (error) {
+        if (error.code === 11000 && error.keyPattern?.tracking_id) continue;
+        if (error.code === 11000 && error.keyPattern?.request_key) fail("Order already submitted. Refresh your orders.");
+        throw error;
+      }
+    }
+    if (!order) fail("Unable to allocate a tracking number. Please retry.", 503);
+    const oid = String(order._id);
+    await logEvent(oid, req.user, null, W.CREATED, "Order created", { total_amount: breakdown.total_amount, order_type: parcel.order_type });
+    const admins = await User.find({ role: "admin", active: { $ne: false } }).select("_id").limit(20).lean();
+    await Promise.all([
+      pushNotification(customerId, "Order created", `Order ${order.tracking_id} created. Awaiting confirmation.`, oid, "success"),
+      ...admins.map((admin) => pushNotification(String(admin._id), "New order awaiting confirmation", `${order.tracking_id} from ${customerName}.`, oid)),
+    ]);
+    res.status(201).json(serializeOrder(order, req.user, true));
+  } finally {
+    pendingSubmissions.delete(lockKey);
   }
+});
 
-  res.status(403).json({
-    detail: "You do not have access to this order",
+router.get("/", async (req, res) => {
+  const { status, zone, agent_id, search } = req.query;
+  const limit = Math.max(1, Math.min(500, Number.parseInt(req.query.limit, 10) || 200));
+  const q = {};
+  if (req.user.role === "customer") q.customer_id = req.user.id;
+  if (req.user.role === "agent") q.agent_id = req.user.id;
+  if (status) {
+    if (!W.ALL_STATUSES.includes(status)) fail("Unknown status", 400);
+    q.status = status;
+  }
+  if (zone) {
+    if (typeof zone !== "string" || !Object.hasOwn(ZONES, zone)) fail("Unknown zone", 400);
+    q.destination_zone = zone;
+  }
+  if (agent_id && req.user.role === "admin") {
+    if (agent_id !== "unassigned" && !mongoose.isObjectIdOrHexString(agent_id)) fail("Invalid agent ID", 400);
+    q.agent_id = agent_id === "unassigned" ? null : agent_id;
+  }
+  if (search) {
+    const term = requiredText(search, "Search", 1, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    q.$or = ["tracking_id", "receiver_name", "customer_name"].map((field) => ({ [field]: { $regex: term, $options: "i" } }));
+  }
+  const docs = await Order.find(q).select("-otp -dedupe_key -request_key -otp_failed_attempts -otp_failed_at").sort({ created_at: -1 }).limit(limit).lean();
+  res.json(docs.map((order) => serializeOrder(order)));
+});
+
+router.get("/:id", async (req, res) => currentDetail(req, res));
+router.get("/:id/history", async (req, res) => {
+  await visibleOrder(req);
+  const docs = await StatusHistory.find({ order_id: req.params.id }).sort({ created_at: 1 }).limit(500).lean();
+  res.json(docs.map(({ _id, __v, ...event }) => ({ ...event, id: String(_id) })));
+});
+
+router.post("/:id/transition", async (req, res) => {
+  const order = await visibleOrder(req);
+  const { to_status: toStatus, reason, note, otp } = req.body || {};
+  if (!W.ALL_STATUSES.includes(toStatus)) fail("Invalid target status", 422);
+  if ([W.ASSIGNED, W.RESCHEDULED].includes(toStatus)) fail("Use the assignment or reschedule action for this status.");
+  checkTransition(order, toStatus, req.user.role);
+  const cleanReason = W.REASON_REQUIRED.has(toStatus) ? reasonText(reason) : reason == null ? null : requiredText(reason, "Reason", 1, 500);
+  const cleanNote = note == null ? null : requiredText(note, "Note", 1, 1000);
+  const metadata = {};
+  const extra = {};
+  if (toStatus === W.DELIVERED) {
+    const failedRecently = Date.now() - Number(new Date(order.otp_failed_at || 0)) < 10 * 60 * 1000;
+    const failures = failedRecently ? order.otp_failed_attempts || 0 : 0;
+    if (failures >= 5) fail("Too many incorrect OTP attempts. Try again in 10 minutes.", 429);
+    if (typeof otp !== "string" || !/^\d{6}$/.test(otp.trim())) fail("A 6-digit delivery OTP is required", 400);
+    if (otp.trim() !== order.otp) {
+      await updateOrder(order, { otp_failed_attempts: failures + 1, otp_failed_at: new Date().toISOString() });
+      fail("Incorrect OTP. Delivery not confirmed.", 400);
+    }
+    metadata.otp_verified = true;
+    extra.otp_failed_attempts = 0;
+    extra.otp_failed_at = null;
+  }
+  await applyTransition(order, toStatus, req.user, cleanReason, cleanNote, metadata, extra);
+  // An admin may unassign an agent; admins can still view the resulting order.
+  res.json(detail(await Order.findById(order._id), req.user));
+});
+
+router.post("/:id/cancel", async (req, res) => {
+  const order = await visibleOrder(req);
+  const reason = reasonText(req.body?.reason);
+  const target = req.user.role === "customer" && !W.PRE_PICKUP.has(order.status) ? W.CANCELLATION_REQUESTED : W.CANCELLED;
+  checkTransition(order, target, req.user.role);
+  await applyTransition(order, target, req.user, reason);
+  await currentDetail(req, res);
+});
+
+router.post("/:id/reschedule", async (req, res) => {
+  const order = await visibleOrder(req);
+  const { scheduled_date: date, reason } = req.body || {};
+  const valid = typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+    Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+  if (!valid || date < today) fail("Select a valid delivery date today or later.", 422);
+  checkTransition(order, W.RESCHEDULED, req.user.role);
+  await applyTransition(order, W.RESCHEDULED, req.user, reasonText(reason), null, { scheduled_date: date },
+    { scheduled_date: date, reschedule_count: (order.reschedule_count || 0) + 1 });
+  await currentDetail(req, res);
+});
+
+router.post("/:id/address", requireRoles("customer", "admin"), async (req, res) => {
+  const order = await visibleOrder(req);
+  const { destination_area: area, delivery_address: address, reason } = req.body || {};
+  const deliveryAddress = requiredText(address, "Delivery address", 5, 1000);
+  const cleanReason = reasonText(reason);
+  if (!W.PRE_PICKUP.has(order.status) && order.status !== W.ADDRESS_EXCEPTION) fail(`Address cannot be changed while the order is ${order.status}`);
+  const zone = zoneForArea(area);
+  const breakdown = calculatePrice({
+    actualWeightKg: order.actual_weight_kg, lengthCm: order.length_cm, widthCm: order.width_cm, heightCm: order.height_cm,
+    originZone: order.origin_zone, destinationZone: zone, paymentMode: order.payment_mode, orderType: order.order_type,
   });
-
-  return false;
-}
-
-function fingerprint(customerId, p) {
-  const raw = [
-    customerId,
-    p.origin_area,
-    p.destination_area,
-    (p.delivery_address || "")
-      .trim()
-      .toLowerCase(),
-    (p.receiver_phone || "").trim(),
-    String(p.actual_weight_kg),
-    String(p.length_cm),
-    String(p.width_cm),
-    String(p.height_cm),
-    p.payment_mode,
-
-    // IMPORTANT:
-    // B2B and B2C should not be considered identical orders.
-    p.order_type === "B2B"
-      ? "B2B"
-      : "B2C",
-  ].join("|");
-
-  return crypto
-    .createHash("sha256")
-    .update(raw)
-    .digest("hex");
-}
-
-// =========================================================
-// POST /api/orders
-// =========================================================
-
-router.post(
-  "/",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const user = req.user;
-
-      if (
-        !["customer", "admin"].includes(
-          user.role
-        )
-      ) {
-        return res.status(403).json({
-          detail:
-            "Only customers and admins can create orders",
-        });
-      }
-
-      const p = req.body || {};
-
-      const required = [
-        "origin_area",
-        "destination_area",
-        "actual_weight_kg",
-        "length_cm",
-        "width_cm",
-        "height_cm",
-        "pickup_address",
-        "delivery_address",
-        "receiver_name",
-        "receiver_phone",
-        "package_description",
-      ];
-
-      for (const f of required) {
-        if (
-          p[f] === undefined ||
-          p[f] === null ||
-          p[f] === ""
-        ) {
-          return res.status(422).json({
-            detail: `${f} is required`,
-          });
-        }
-      }
-
-      // ---------------------------------------------------
-      // CUSTOMER
-      // ---------------------------------------------------
-
-      let customerId = user.id;
-      let customerName = user.name;
-
-      if (user.role === "admin") {
-        if (!p.customer_id) {
-          return res.status(400).json({
-            detail:
-              "customer_id is required when an admin creates an order",
-          });
-        }
-
-        const cust = await User.findOne({
-          _id: p.customer_id,
-          role: "customer",
-        });
-
-        if (!cust) {
-          return res.status(404).json({
-            detail: "Customer not found",
-          });
-        }
-
-        customerId = String(cust._id);
-        customerName = cust.name;
-      }
-
-      // ---------------------------------------------------
-      // ZONES
-      // ---------------------------------------------------
-
-      let oz;
-      let dz;
-
-      try {
-        oz = zoneForArea(p.origin_area);
-        dz = zoneForArea(
-          p.destination_area
-        );
-      } catch (e) {
-        return res.status(400).json({
-          detail: e.message,
-        });
-      }
-
-      // ---------------------------------------------------
-      // PAYMENT MODE
-      // ---------------------------------------------------
-
-      const paymentMode =
-        p.payment_mode === "COD"
-          ? "COD"
-          : "PREPAID";
-
-      // ---------------------------------------------------
-      // ORDER TYPE
-      //
-      // Only B2B is treated as B2B.
-      // Everything else safely defaults to B2C.
-      // ---------------------------------------------------
-
-      const orderType =
-        p.order_type === "B2B"
-          ? "B2B"
-          : "B2C";
-
-      // ---------------------------------------------------
-      // IDEMPOTENCY / DUPLICATE CHECK
-      // ---------------------------------------------------
-
-      const fp =
-        p.idempotency_key ||
-        fingerprint(customerId, {
-          ...p,
-          payment_mode: paymentMode,
-          order_type: orderType,
-        });
-
-      const existing =
-        await Order.findOne({
-          dedupe_key: fp,
-          status: {
-            $nin: [
-              ...W.TERMINAL_STATUSES,
-            ],
-          },
-        });
-
-      if (existing) {
-        return res.status(409).json({
-          detail: `A near-identical active order already exists (${existing.tracking_id}). Duplicate submission blocked.`,
-        });
-      }
-
-      // ---------------------------------------------------
-      // CALCULATE PRICE
-      // ---------------------------------------------------
-
-      const breakdown =
-        calculatePrice({
-          actualWeightKg: Number(
-            p.actual_weight_kg
-          ),
-
-          lengthCm: Number(
-            p.length_cm
-          ),
-
-          widthCm: Number(
-            p.width_cm
-          ),
-
-          heightCm: Number(
-            p.height_cm
-          ),
-
-          originZone: oz,
-
-          destinationZone: dz,
-
-          paymentMode,
-
-          // IMPORTANT:
-          // This activates the B2B discount.
-          orderType,
-        });
-
-      // ---------------------------------------------------
-      // CREATE ORDER
-      // ---------------------------------------------------
-
-      const order =
-        await Order.create({
-          tracking_id:
-            genTrackingId(),
-
-          customer_id:
-            customerId,
-
-          customer_name:
-            customerName,
-
-          origin_area:
-            p.origin_area,
-
-          origin_zone:
-            oz,
-
-          destination_area:
-            p.destination_area,
-
-          destination_zone:
-            dz,
-
-          pickup_address:
-            p.pickup_address,
-
-          delivery_address:
-            p.delivery_address,
-
-          receiver_name:
-            p.receiver_name,
-
-          receiver_phone:
-            p.receiver_phone,
-
-          package_description:
-            p.package_description,
-
-          actual_weight_kg:
-            Number(
-              p.actual_weight_kg
-            ),
-
-          length_cm:
-            Number(p.length_cm),
-
-          width_cm:
-            Number(p.width_cm),
-
-          height_cm:
-            Number(p.height_cm),
-
-          payment_mode:
-            paymentMode,
-
-          // IMPORTANT:
-          // Save B2B/B2C on the order.
-          order_type:
-            orderType,
-
-          price_breakdown:
-            breakdown,
-
-          total_amount:
-            breakdown.total_amount,
-
-          status:
-            W.CREATED,
-
-          agent_id:
-            null,
-
-          agent_name:
-            null,
-
-          attempt_count:
-            0,
-
-          reschedule_count:
-            0,
-
-          needs_admin_review:
-            false,
-
-          address_corrected:
-            false,
-
-          scheduled_date:
-            null,
-
-          otp:
-            genOtp(),
-
-          dedupe_key:
-            fp,
-        });
-
-      const oid =
-        String(order._id);
-
-      await logEvent(
-        oid,
-        user,
-        null,
-        W.CREATED,
-        "Order created",
-        {
-          total_amount:
-            breakdown.total_amount,
-
-          order_type:
-            orderType,
-        }
-      );
-
-      await pushNotification(
-        customerId,
-        "Order created",
-        `Order ${order.tracking_id} created. Awaiting confirmation.`,
-        oid,
-        "success"
-      );
-
-      const admins =
-        await User.find({
-          role: "admin",
-        }).limit(20);
-
-      for (const a of admins) {
-        await pushNotification(
-          String(a._id),
-          "New order awaiting confirmation",
-          `${order.tracking_id} from ${customerName}.`,
-          oid
-        );
-      }
-
-      res.status(201).json(
-        serialize(order)
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// GET /api/orders
-// =========================================================
-
-router.get(
-  "/",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const user = req.user;
-
-      const {
-        status,
-        zone,
-        agent_id,
-        search,
-      } = req.query;
-
-      const limit = Math.min(
-        Number(req.query.limit) || 200,
-        500
-      );
-
-      const q = {};
-
-      if (user.role === "customer") {
-        q.customer_id = user.id;
-      } else if (
-        user.role === "agent"
-      ) {
-        q.agent_id = user.id;
-      }
-
-      if (status) {
-        q.status = status;
-      }
-
-      if (zone) {
-        q.destination_zone = zone;
-      }
-
-      if (
-        agent_id &&
-        user.role === "admin"
-      ) {
-        q.agent_id =
-          agent_id === "unassigned"
-            ? null
-            : agent_id;
-      }
-
-      if (search) {
-        q.$or = [
-          {
-            tracking_id: {
-              $regex: search,
-              $options: "i",
-            },
-          },
-          {
-            receiver_name: {
-              $regex: search,
-              $options: "i",
-            },
-          },
-          {
-            customer_name: {
-              $regex: search,
-              $options: "i",
-            },
-          },
-        ];
-      }
-
-      const docs =
-        await Order.find(q)
-          .sort({
-            created_at: -1,
-          })
-          .limit(limit);
-
-      res.json(
-        docs.map(serialize)
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// GET /api/orders/:id
-// =========================================================
-
-router.get(
-  "/:id",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      const out =
-        serialize(order);
-
-      out.allowed_transitions =
-        W.allowedNext(
-          order.status,
-          req.user.role
-        );
-
-      res.json(out);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// GET /api/orders/:id/history
-// =========================================================
-
-router.get(
-  "/:id/history",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      const StatusHistory =
-        (
-          await import(
-            "../models/StatusHistory.js"
-          )
-        ).default;
-
-      const docs =
-        await StatusHistory.find({
-          order_id:
-            req.params.id,
-        })
-          .sort({
-            created_at: 1,
-          })
-          .limit(500)
-          .lean();
-
-      res.json(
-        docs.map((d) => ({
-          ...d,
-          id: String(d._id),
-          _id: undefined,
-        }))
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// POST /api/orders/:id/transition
-// =========================================================
-
-router.post(
-  "/:id/transition",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      const role =
-        req.user.role;
-
-      const {
-        to_status: toStatus,
-        reason,
-        note,
-        otp,
-      } = req.body || {};
-
-      if (!toStatus) {
-        return res.status(422).json({
-          detail:
-            "to_status is required",
-        });
-      }
-
-      if (
-        W.FROZEN_STATUSES.has(
-          order.status
-        ) &&
-        role !== "admin"
-      ) {
-        return res.status(409).json({
-          detail: `Order is ${order.status} and frozen pending admin review`,
-        });
-      }
-
-      if (
-        W.TERMINAL_STATUSES.has(
-          order.status
-        )
-      ) {
-        return res.status(409).json({
-          detail: `Order is ${order.status} and final`,
-        });
-      }
-
-      const err =
-        W.validateTransition(
-          order,
-          toStatus,
-          role
-        );
-
-      if (err) {
-        return res.status(409).json({
-          detail: err,
-        });
-      }
-
-      if (
-        W.REASON_REQUIRED.has(
-          toStatus
-        ) &&
-        !(reason || "").trim()
-      ) {
-        return res.status(400).json({
-          detail: `A reason is required to set status ${toStatus}`,
-        });
-      }
-
-      const metadata = {};
-
-      if (
-        toStatus ===
-        W.DELIVERED
-      ) {
-        if (!otp) {
-          return res.status(400).json({
-            detail:
-              "Delivery OTP is required to complete delivery",
-          });
-        }
-
-        if (
-          String(otp).trim() !==
-          order.otp
-        ) {
-          return res.status(400).json({
-            detail:
-              "Incorrect OTP. Delivery not confirmed.",
-          });
-        }
-
-        metadata.otp_verified =
-          true;
-      }
-
-      if (
-        toStatus ===
-          W.CANCELLED &&
-        role === "customer" &&
-        !W.PRE_PICKUP.has(
-          order.status
-        )
-      ) {
-        return res.status(409).json({
-          detail:
-            "Cancellation after pickup requires admin approval. Please request cancellation.",
-        });
-      }
-
-      await applyTransition(
-        order,
-        toStatus,
-        req.user,
-        reason,
-        note,
-        metadata
-      );
-
-      const updated =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!updated) return;
-
-      const out =
-        serialize(updated);
-
-      out.allowed_transitions =
-        W.allowedNext(
-          updated.status,
-          role
-        );
-
-      res.json(out);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// POST /api/orders/:id/cancel
-// =========================================================
-
-router.post(
-  "/:id/cancel",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      const { reason } =
-        req.body || {};
-
-      if (
-        !reason ||
-        reason.trim().length < 3
-      ) {
-        return res.status(422).json({
-          detail:
-            "A reason (min 3 characters) is required",
-        });
-      }
-
-      const target =
-        req.user.role ===
-          "customer" &&
-        !W.PRE_PICKUP.has(
-          order.status
-        )
-          ? W.CANCELLATION_REQUESTED
-          : W.CANCELLED;
-
-      const err =
-        W.validateTransition(
-          order,
-          target,
-          req.user.role
-        );
-
-      if (err) {
-        return res.status(409).json({
-          detail: err,
-        });
-      }
-
-      await applyTransition(
-        order,
-        target,
-        req.user,
-        reason
-      );
-
-      const updated =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      res.json(
-        serialize(updated)
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// POST /api/orders/:id/reschedule
-// =========================================================
-
-router.post(
-  "/:id/reschedule",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      const {
-        scheduled_date:
-          scheduledDate,
-        reason,
-      } = req.body || {};
-
-      if (!scheduledDate) {
-        return res.status(422).json({
-          detail:
-            "scheduled_date is required",
-        });
-      }
-
-      if (
-        !reason ||
-        reason.trim().length < 3
-      ) {
-        return res.status(422).json({
-          detail:
-            "A reason (min 3 characters) is required",
-        });
-      }
-
-      const err =
-        W.validateTransition(
-          order,
-          W.RESCHEDULED,
-          req.user.role
-        );
-
-      if (err) {
-        return res.status(409).json({
-          detail: err,
-        });
-      }
-
-      await Order.updateOne(
-        { _id: order._id },
-        {
-          $set: {
-            scheduled_date:
-              scheduledDate,
-
-            reschedule_count:
-              (order.reschedule_count ||
-                0) + 1,
-          },
-        }
-      );
-
-      await applyTransition(
-        order,
-        W.RESCHEDULED,
-        req.user,
-        reason,
-        null,
-        {
-          scheduled_date:
-            scheduledDate,
-        }
-      );
-
-      const updated =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      res.json(
-        serialize(updated)
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// =========================================================
-// POST /api/orders/:id/address
-// =========================================================
-
-router.post(
-  "/:id/address",
-  getCurrentUser,
-  async (req, res, next) => {
-    try {
-      const order =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      if (!order) return;
-
-      if (
-        !assertVisible(
-          order,
-          req.user,
-          res
-        )
-      ) {
-        return;
-      }
-
-      if (
-        req.user.role === "agent"
-      ) {
-        return res.status(403).json({
-          detail:
-            "Agents cannot edit delivery addresses",
-        });
-      }
-
-      const {
-        destination_area:
-          destinationArea,
-        delivery_address:
-          deliveryAddress,
-        reason,
-      } = req.body || {};
-
-      if (!destinationArea) {
-        return res.status(422).json({
-          detail:
-            "destination_area is required",
-        });
-      }
-
-      if (
-        !deliveryAddress ||
-        deliveryAddress.length < 5
-      ) {
-        return res.status(422).json({
-          detail:
-            "delivery_address must be at least 5 characters",
-        });
-      }
-
-      if (
-        !reason ||
-        reason.trim().length < 3
-      ) {
-        return res.status(422).json({
-          detail:
-            "A reason (min 3 characters) is required",
-        });
-      }
-
-      const allowedStatuses =
-        new Set([
-          ...W.PRE_PICKUP,
-          W.ADDRESS_EXCEPTION,
-        ]);
-
-      if (
-        !allowedStatuses.has(
-          order.status
-        )
-      ) {
-        return res.status(409).json({
-          detail: `Address cannot be changed while the order is ${order.status}`,
-        });
-      }
-
-      let dz;
-
-      try {
-        dz = zoneForArea(
-          destinationArea
-        );
-      } catch (e) {
-        return res.status(400).json({
-          detail: e.message,
-        });
-      }
-
-      // ---------------------------------------------------
-      // RECALCULATE PRICE
-      // ---------------------------------------------------
-
-      const orderType =
-        order.order_type === "B2B"
-          ? "B2B"
-          : "B2C";
-
-      const breakdown =
-        calculatePrice({
-          actualWeightKg:
-            order.actual_weight_kg,
-
-          lengthCm:
-            order.length_cm,
-
-          widthCm:
-            order.width_cm,
-
-          heightCm:
-            order.height_cm,
-
-          originZone:
-            order.origin_zone,
-
-          destinationZone:
-            dz,
-
-          paymentMode:
-            order.payment_mode,
-
-          // IMPORTANT:
-          // Preserve B2B discount after
-          // destination address changes.
-          orderType,
-        });
-
-      await Order.updateOne(
-        { _id: order._id },
-        {
-          $set: {
-            destination_area:
-              destinationArea,
-
-            destination_zone:
-              dz,
-
-            delivery_address:
-              deliveryAddress,
-
-            price_breakdown:
-              breakdown,
-
-            total_amount:
-              breakdown.total_amount,
-
-            address_corrected:
-              true,
-
-            updated_at:
-              nowIso(),
-          },
-        }
-      );
-
-      await logEvent(
-        req.params.id,
-        req.user,
-        order.status,
-        order.status,
-        reason,
-        {
-          event:
-            "ADDRESS_UPDATED",
-
-          previous_area:
-            order.destination_area,
-
-          previous_address:
-            order.delivery_address,
-
-          new_area:
-            destinationArea,
-
-          new_total_amount:
-            breakdown.total_amount,
-        }
-      );
-
-      await pushNotification(
-        order.customer_id,
-        "Delivery address updated",
-        `Order ${order.tracking_id} address changed to ${destinationArea}.`,
-        req.params.id,
-        "warning"
-      );
-
-      const updated =
-        await getOrderOr404(
-          req.params.id,
-          res
-        );
-
-      res.json(
-        serialize(updated)
-      );
-    } catch (err) {
-      next(err);
-    }
-  }
-);
+  const reassign = order.status === W.ASSIGNED && order.destination_zone !== zone;
+  const updates = {
+    destination_area: area, destination_zone: zone, delivery_address: deliveryAddress,
+    price_breakdown: breakdown, total_amount: breakdown.total_amount, address_corrected: true,
+    ...(reassign ? { status: W.PENDING_ASSIGNMENT, agent_id: null, agent_name: null } : {}),
+  };
+  await updateOrder(order, updates);
+  await logEvent(req.params.id, req.user, order.status, updates.status || order.status, cleanReason, {
+    event: "ADDRESS_UPDATED", previous_area: order.destination_area, previous_address: order.delivery_address,
+    new_area: area, new_total_amount: breakdown.total_amount, reassignment_required: reassign,
+  });
+  await Promise.all([
+    pushNotification(order.customer_id, "Delivery address updated", `Order ${order.tracking_id} address changed to ${area}.`, req.params.id, "warning"),
+    ...(order.agent_id ? [pushNotification(order.agent_id, reassign ? "Delivery unassigned" : "Delivery address updated",
+      `Order ${order.tracking_id} destination changed to ${area}.`, req.params.id, "warning")] : []),
+  ]);
+  await currentDetail(req, res);
+});
 
 export default router;

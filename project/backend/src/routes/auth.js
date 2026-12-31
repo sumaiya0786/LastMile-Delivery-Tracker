@@ -35,10 +35,11 @@ function publicUser(user) {
 router.post("/register", async (req, res, next) => {
   try {
     const { name, email, password, phone } = req.body || {};
-    if (!name || name.length < 2) return res.status(422).json({ detail: "Name must be at least 2 characters" });
-    if (!email) return res.status(422).json({ detail: "Email is required" });
-    if (!password || password.length < 6) return res.status(422).json({ detail: "Password must be at least 6 characters" });
+    if (typeof name !== "string" || name.trim().length < 2 || name.length > 120) return res.status(422).json({ detail: "Name must be at least 2 characters" });
+    if (typeof email !== "string" || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return res.status(422).json({ detail: "Email is required" });
+    if (typeof password !== "string" || password.length < 6 || Buffer.byteLength(password) > 72) return res.status(422).json({ detail: "Password must be at least 6 characters" });
 
+    if (phone != null && (typeof phone !== "string" || phone.length > 40)) return res.status(422).json({ detail: "Invalid phone number" });
     const normalizedEmail = email.toLowerCase().trim();
     const existing = await User.findOne({ email: normalizedEmail });
     if (existing) return res.status(400).json({ detail: "An account with this email already exists" });
@@ -46,7 +47,7 @@ router.post("/register", async (req, res, next) => {
     const user = await User.create({
       name: name.trim(),
       email: normalizedEmail,
-      password_hash: hashPassword(password),
+      password_hash: await hashPassword(password),
       role: "customer",
       phone: phone || null,
       active: true,
@@ -63,7 +64,7 @@ router.post("/register", async (req, res, next) => {
 router.post("/login", async (req, res, next) => {
   try {
     const { email, password } = req.body || {};
-    if (!email || !password) return res.status(422).json({ detail: "Email and password are required" });
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password || email.length > 254 || password.length > 1024) return res.status(422).json({ detail: "Email and password are required" });
 
     const normalizedEmail = email.toLowerCase().trim();
     const ip = req.ip || "unknown";
@@ -79,7 +80,7 @@ router.post("/login", async (req, res, next) => {
     }
 
     const user = await User.findOne({ email: normalizedEmail });
-    if (!user || !verifyPassword(password, user.password_hash || "")) {
+    if (!user || !(await verifyPassword(password, user.password_hash || ""))) {
       await LoginAttempt.updateOne(
         { identifier },
         { $inc: { count: 1 }, $set: { last_at: new Date().toISOString() } },
@@ -103,7 +104,7 @@ router.get("/me", getCurrentUser, (req, res) => {
 });
 
 router.post("/logout", (req, res) => {
-  res.clearCookie("access_token", { path: "/" });
+  res.clearCookie("access_token", { path: "/", httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: process.env.NODE_ENV === "production" ? "none" : "lax" });
   res.json({ ok: true });
 });
 

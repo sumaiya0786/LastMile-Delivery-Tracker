@@ -3,7 +3,7 @@
  */
 import User from "../models/User.js";
 import Order from "../models/Order.js";
-import { hashPassword, verifyPassword } from "./password.js";
+import { hashPassword } from "./password.js";
 import { calculatePrice } from "./pricing.js";
 import { genOtp, genTrackingId, logEvent } from "./services.js";
 import { zoneForArea } from "./zones.js";
@@ -40,13 +40,8 @@ const SYSTEM_ACTOR = { id: "system", name: "Seed System", role: "admin" };
 
 async function ensureUser(email, name, role, password, extra = {}) {
   const existing = await User.findOne({ email });
-  if (existing) {
-    if (!verifyPassword(password, existing.password_hash || "")) {
-      await User.updateOne({ _id: existing._id }, { $set: { password_hash: hashPassword(password) } });
-    }
-    return existing;
-  }
-  return User.create({ name, email, password_hash: hashPassword(password), role, active: true, ...extra });
+  if (existing) return existing;
+  return User.create({ name, email, password_hash: await hashPassword(password), role, active: true, ...extra });
 }
 
 export async function seed() {

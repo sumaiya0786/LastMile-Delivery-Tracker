@@ -42,7 +42,8 @@ export const ADJACENT_ZONES = {
 };
 
 export function zoneForArea(area) {
-  const zone = AREA_ZONE[area];
-  if (!zone) throw new Error(`Unknown service area: ${area}`);
-  return zone;
+  if (typeof area !== "string" || !Object.hasOwn(AREA_ZONE, area)) {
+    throw Object.assign(new Error("Unknown service area"), { status: 400 });
+  }
+  return AREA_ZONE[area];
 }
